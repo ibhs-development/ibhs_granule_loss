@@ -1,5 +1,6 @@
 import base64
 import functools
+import io
 import re
 from collections import deque
 from pathlib import Path
@@ -11,6 +12,7 @@ import matplotlib.pyplot as plt
 from skimage.measure import label, regionprops
 from scipy import stats
 from PIL import Image
+from openpyxl import load_workbook
 
 # The script will scan this folder for image pairs.
 # All steps we need
@@ -29,6 +31,7 @@ OUTPUT_FIG = "Completed_GL"          # figure file name
 IGL_CUTOFF_MM2 = 2.58
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
+WORKBOOK_EXTENSIONS = {".xlsx", ".xlsm"}
 CROPPED_SUFFIX = "_cropped"
 ANNOTATED_SUFFIX = "_annotated"
 GENERATED_IMAGE_SUFFIXES = (CROPPED_SUFFIX, ANNOTATED_SUFFIX, "_cleaned")
@@ -370,18 +373,195 @@ def original_impact_name(impact_name: str) -> str:
     return "_".join(part for part in without_scale.split("_") if part)
 
 
+def _normalized_excel_header(value: object) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
+
+
+def _find_excel_header(worksheet, header: str, search_rows: int = 20) -> tuple[int, int]:
+    """Return the one-based (column, row) for an exact header near the sheet top."""
+    wanted = _normalized_excel_header(header)
+    matches = []
+    for row in range(1, min(search_rows, worksheet.max_row) + 1):
+        for column in range(1, worksheet.max_column + 1):
+            if _normalized_excel_header(worksheet.cell(row, column).value) == wanted:
+                matches.append((column, row))
+    if not matches:
+        raise ValueError(
+            f"Header {header!r} was not found in the first {search_rows} rows "
+            f"of worksheet {worksheet.title!r}."
+        )
+    columns = {column for column, _ in matches}
+    if len(matches) > 1 or len(columns) > 1:
+        locations = ", ".join(
+            f"{worksheet.cell(row, column).coordinate}" for column, row in matches
+        )
+        raise ValueError(f"Header {header!r} is ambiguous: {locations}.")
+    return matches[0]
+
+
+def _safe_excel_image_name(value: object) -> str:
+    text = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value or "").strip())
+    return text.strip("._-") or "unnamed"
+
+
+def _is_blank_black_excel_image(data: bytes, nonblack_fraction: float = 0.01) -> bool:
+    """Identify the all-black placeholder images used by GL comparison workbooks."""
+    with Image.open(io.BytesIO(data)) as image:
+        rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    bright = rgb.max(axis=2) > 12
+    return float(bright.mean()) < nonblack_fraction
+
+
+def generate_workbook_image_pairs(
+    workbook_path: str | Path,
+    extraction_folder: str | Path,
+    cropped_suffix: str = CROPPED_SUFFIX,
+    log_callback=None,
+) -> pd.DataFrame:
+    """
+    Extract usable GL scale images from ``Compare`` without editing the workbook.
+
+    Images are associated with rows by their Excel drawing anchors. The impact name
+    comes from the row's ``Measurement data name`` cell. All-black placeholder images
+    are ignored before any files are staged or analyzed.
+    """
+    source_path = Path(workbook_path)
+    if not source_path.is_file():
+        raise FileNotFoundError(f"The input workbook does not exist: {source_path}")
+    if source_path.suffix.lower() not in WORKBOOK_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported workbook type {source_path.suffix!r}. "
+            f"Supported: {', '.join(sorted(WORKBOOK_EXTENSIONS))}."
+        )
+
+    def log(message):
+        if log_callback:
+            log_callback(message)
+        else:
+            print(message)
+
+    workbook = load_workbook(source_path, read_only=False, data_only=True)
+    try:
+        if "Compare" not in workbook.sheetnames:
+            raise ValueError(
+                f"Worksheet 'Compare' was not found in {source_path.name!r}."
+            )
+        worksheet = workbook["Compare"]
+        name_column, _ = _find_excel_header(worksheet, "Measurement data name")
+        image_column, image_header_row = _find_excel_header(
+            worksheet, "Height diff. image"
+        )
+
+        embedded = {}
+        for excel_image in worksheet._images:  # anchors are exposed here by openpyxl
+            anchor = getattr(excel_image.anchor, "_from", None)
+            if anchor is None:
+                continue
+            key = (anchor.row + 1, anchor.col + 1)
+            if key in embedded:
+                cell = worksheet.cell(*key).coordinate
+                raise ValueError(f"More than one embedded image is anchored to {cell}.")
+            embedded[key] = excel_image
+
+        image_rows = sorted(
+            row
+            for row, column in embedded
+            if column == image_column and row > image_header_row
+        )
+        if not image_rows:
+            raise ValueError(
+                "No embedded images were found under "
+                f"Compare!{worksheet.cell(image_header_row, image_column).coordinate} "
+                "('Height diff. image')."
+            )
+
+        destination = Path(extraction_folder)
+        destination.mkdir(parents=True, exist_ok=True)
+        pairs = []
+        skipped_black = 0
+        used_filenames: set[str] = set()
+
+        for row in image_rows:
+            excel_image = embedded[(row, image_column)]
+            data = excel_image._data()
+            if _is_blank_black_excel_image(data):
+                skipped_black += 1
+                continue
+
+            measurement_value = worksheet.cell(row, name_column).value
+            impact = str(measurement_value or f"row_{row}").strip() or f"row_{row}"
+            filename_stem = _safe_excel_image_name(impact)
+            unique_stem = filename_stem
+            if unique_stem.casefold() in used_filenames:
+                unique_stem = f"{filename_stem}_row_{row}"
+            used_filenames.add(unique_stem.casefold())
+
+            image_format = (getattr(excel_image, "format", None) or "png").lower()
+            suffix = ".jpg" if image_format in {"jpg", "jpeg"} else f".{image_format}"
+            if suffix not in IMAGE_EXTENSIONS:
+                suffix = ".png"
+            image_path = destination / f"{unique_stem}{suffix}"
+
+            if suffix == f".{image_format}" or (
+                suffix == ".jpg" and image_format in {"jpg", "jpeg"}
+            ):
+                image_path.write_bytes(data)
+            else:
+                with Image.open(io.BytesIO(data)) as image:
+                    image.convert("RGB").save(image_path)
+
+            crop_path = cropped_output_path(image_path, cropped_suffix)
+            info = clean_shingle_artifacts(image_path=image_path, output_path=crop_path)
+            log(
+                f"  - row {row}, {impact}: extracted -> {image_path.name}; "
+                f"crop -> {crop_path.name} | removed {info['removed_pixels']} px | "
+                f"scale line found: {info['scale_line_found']}"
+            )
+            pairs.append(
+                {
+                    "Impact": impact,
+                    "original": image_path.as_posix(),
+                    "cropped": crop_path.as_posix(),
+                }
+            )
+    finally:
+        workbook.close()
+
+    log(
+        f"Workbook {source_path.name}: found {len(image_rows)} embedded image row(s), "
+        f"ignored {skipped_black} blank black image(s), and staged {len(pairs)} image(s)."
+    )
+    return pd.DataFrame(pairs, columns=["Impact", "original", "cropped"])
+
+
 def generate_image_pairs(
     root_folder: str | Path,
     cropped_suffix: str = CROPPED_SUFFIX,
     log_callback=None,
+    extraction_folder: str | Path | None = None,
 ) -> pd.DataFrame:
     """
     Scan for scale-bar input images, generate their cropped/cleaned partners,
     and return the pair table used by the analysis pipeline.
     """
     root_path = Path(root_folder)
+    if root_path.is_file():
+        if root_path.suffix.lower() not in WORKBOOK_EXTENSIONS:
+            raise ValueError(
+                f"The input is a file but not a supported Excel workbook: {root_path}"
+            )
+        if extraction_folder is None:
+            extraction_folder = (
+                root_path.parent / f"{root_path.stem}_granule_loss_results" / "extracted_images"
+            )
+        return generate_workbook_image_pairs(
+            workbook_path=root_path,
+            extraction_folder=extraction_folder,
+            cropped_suffix=cropped_suffix,
+            log_callback=log_callback,
+        )
     if not root_path.is_dir():
-        raise FileNotFoundError(f"The input folder does not exist: {root_path}")
+        raise FileNotFoundError(f"The input folder or workbook does not exist: {root_path}")
 
     def log(message):
         if log_callback:
@@ -1262,10 +1442,11 @@ def process_granule_loss(
     forced_scale_mm=None,
 ):
     """
-    Process granule loss analysis on images in the input folder.
+    Process granule loss analysis from an image folder or GL comparison workbook.
 
     Args:
-        input_folder (str): Path to the folder containing image subdirectories
+        input_folder (str): Path to an image folder, or to an .xlsx/.xlsm workbook
+            containing ``Compare`` / ``Height diff. image`` embedded photos.
         output_folder (str): Path to save output files
         igl_cutoff_mm2 (float): Threshold for IGL vs PGL classification (default: 2.58)
         log_callback (callable): Optional callback function for logging messages
@@ -1282,16 +1463,21 @@ def process_granule_loss(
         else:
             print(message)
 
+    output_path = Path(output_folder)
+    output_path.mkdir(parents=True, exist_ok=True)
+
     image_pairs_df = generate_image_pairs(
         root_folder=input_folder,
         cropped_suffix=CROPPED_SUFFIX,
         log_callback=log,
+        extraction_folder=output_path / "extracted_images",
     )
 
     if image_pairs_df.empty:
         raise ValueError(
-            f"No supported scale-bar images were found in '{input_folder}'. "
-            f"Supported extensions: {', '.join(sorted(IMAGE_EXTENSIONS))}."
+            f"No usable scale-bar images were found in '{input_folder}'. "
+            f"Supported image extensions: {', '.join(sorted(IMAGE_EXTENSIONS))}; "
+            f"supported workbooks: {', '.join(sorted(WORKBOOK_EXTENSIONS))}."
         )
 
     rows = []
@@ -1465,9 +1651,6 @@ def process_granule_loss(
     plt.tight_layout()
 
     # Save outputs
-    output_path = Path(output_folder)
-    output_path.mkdir(parents=True, exist_ok=True)
-
     # fig_path = output_path / "granule_loss_plot.png"
     # fig.savefig(str(fig_path), dpi=300, bbox_inches="tight")
     # log(f"\nSaved figure to: {fig_path}")

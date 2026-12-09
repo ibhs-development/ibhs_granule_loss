@@ -101,7 +101,10 @@ pip install -r requirements.txt
 
 ## Input data expectations
 
-Set a **Scale-image folder** that contains the processed microscope images with scale bars. The scan is recursive, so nested folders are okay.
+Use either of these Granule Loss inputs:
+
+- A **scale-image folder** containing processed microscope images with scale bars. The scan is recursive, so nested folders are okay.
+- An `.xlsx` or `.xlsm` comparison workbook. The app reads embedded photos from the **Compare** worksheet under **Height diff. image** (column B in the standard export), uses **Measurement data name** (column A) as the impact name, and ignores blank black image rows. The source workbook is never edited. Extracted images, crops, and annotations are stored under `extracted_images` in the selected results folder.
 
 Supported image extensions:
 - `.png`
@@ -125,8 +128,8 @@ python app.py
 ```
 
 In the GUI:
-- Select **Scale-image folder**
-- Select **Results folder** or leave it blank to use `granule_loss_results` under the selected input folder
+- Select an image folder with **Folder...**, or a comparison workbook with **Excel...**
+- Select **Results folder**, or leave it blank. Folder input defaults to `granule_loss_results` inside that folder; workbook input defaults to `<workbook name>_granule_loss_results` beside the workbook.
 - Optionally set **IGL vs PGL Threshold (mm²)** (default: `2.58`)
 - Optionally set **Scale bar length** (default *Auto-detect*; pick `5 mm` … `30 mm` to force it)
 - Click **Generate Crops + Analyze**

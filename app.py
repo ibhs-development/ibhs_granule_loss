@@ -167,22 +167,28 @@ class GranuleLossApp:
         )
         ttk.Label(
             main_frame,
-            text="Select a folder of scale-bar images. Cropped and annotated analysis copies are saved beside each source image.",
+            text=(
+                "Select a folder of scale-bar images or an Excel comparison workbook. "
+                "Workbook images are read from Compare / Height diff. image."
+            ),
         ).grid(row=1, column=0, sticky=tk.W, pady=(2, 12))
 
         folder_frame = ttk.LabelFrame(main_frame, text="Folders", padding="12")
         folder_frame.grid(row=2, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
         folder_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(folder_frame, text="Scale-image folder", style='Section.TLabel').grid(
+        ttk.Label(folder_frame, text="Input source", style='Section.TLabel').grid(
             row=0, column=0, sticky=tk.W, pady=5
         )
         ttk.Entry(folder_frame, textvariable=self.input_folder_var, width=60).grid(
             row=0, column=1, sticky=(tk.W, tk.E), pady=5, padx=8
         )
-        ttk.Button(folder_frame, text="Browse...", command=self.browse_input_folder).grid(
+        ttk.Button(folder_frame, text="Folder...", command=self.browse_input_folder).grid(
             row=0, column=2, pady=5
         )
+        ttk.Button(
+            folder_frame, text="Excel...", command=self.browse_input_workbook
+        ).grid(row=0, column=3, pady=5, padx=(6, 0))
 
         ttk.Label(folder_frame, text="Results folder", style='Section.TLabel').grid(
             row=1, column=0, sticky=tk.W, pady=5
@@ -191,7 +197,7 @@ class GranuleLossApp:
             row=1, column=1, sticky=(tk.W, tk.E), pady=5, padx=8
         )
         ttk.Button(folder_frame, text="Browse...", command=self.browse_output_folder).grid(
-            row=1, column=2, pady=5
+            row=1, column=2, columnspan=2, sticky=tk.W, pady=5
         )
 
         settings_frame = ttk.LabelFrame(main_frame, text="Settings", padding="12")
@@ -1009,6 +1015,22 @@ class GranuleLossApp:
             if not self.output_folder_var.get():
                 self.output_folder_var.set(str(Path(folder) / "granule_loss_results"))
 
+    def browse_input_workbook(self):
+        filename = filedialog.askopenfilename(
+            title="Select Granule Loss Comparison Workbook",
+            filetypes=(
+                ("Excel workbooks", "*.xlsx *.xlsm"),
+                ("All files", "*.*"),
+            ),
+        )
+        if filename:
+            self.input_folder_var.set(filename)
+            if not self.output_folder_var.get().strip():
+                workbook = Path(filename)
+                self.output_folder_var.set(
+                    str(workbook.parent / f"{workbook.stem}_granule_loss_results")
+                )
+
     def browse_output_folder(self):
         folder = filedialog.askdirectory(title="Select Output Folder")
         if folder:
@@ -1033,13 +1055,16 @@ class GranuleLossApp:
     def validate_inputs(self):
         """Validate user inputs before running analysis."""
         if not self.input_folder_var.get():
-            messagebox.showerror("Error", "Please select an input folder.")
+            messagebox.showerror("Error", "Please select an image folder or Excel workbook.")
             return False
 
+        input_path = Path(self.input_folder_var.get())
         if not self.output_folder_var.get():
-            self.output_folder_var.set(
-                str(Path(self.input_folder_var.get()) / "granule_loss_results")
-            )
+            if input_path.is_file():
+                default_output = input_path.parent / f"{input_path.stem}_granule_loss_results"
+            else:
+                default_output = input_path / "granule_loss_results"
+            self.output_folder_var.set(str(default_output))
 
         try:
             threshold = float(self.threshold_var.get())
@@ -1049,8 +1074,13 @@ class GranuleLossApp:
             messagebox.showerror("Error", "Please enter a valid positive number for the threshold.")
             return False
 
-        if not Path(self.input_folder_var.get()).exists():
-            messagebox.showerror("Error", "Input folder does not exist.")
+        if not input_path.exists():
+            messagebox.showerror("Error", "Input folder or workbook does not exist.")
+            return False
+        if input_path.is_file() and input_path.suffix.lower() not in {".xlsx", ".xlsm"}:
+            messagebox.showerror(
+                "Error", "The selected input file must be an .xlsx or .xlsm workbook."
+            )
             return False
 
         return True
@@ -1097,7 +1127,7 @@ class GranuleLossApp:
             threshold = float(self.threshold_var.get())
             forced_scale_mm = self.selected_scale_mm()
 
-            self.log_message(f"\nInput Folder: {input_folder}")
+            self.log_message(f"\nInput Source: {input_folder}")
             self.log_message(f"Output Folder: {output_folder}")
             self.log_message(f"IGL/PGL Threshold: {threshold} mm2")
             self.log_message(
@@ -1105,8 +1135,19 @@ class GranuleLossApp:
                 if forced_scale_mm
                 else "Scale bar: auto-detected per image (file-name tag, then printed label)"
             )
-            self.log_message("\nCropped images will be saved beside each source as *_cropped.*")
-            self.log_message("Annotated images with per-spot areas will be saved as *_annotated.*\n")
+            if Path(input_folder).is_file():
+                self.log_message(
+                    "\nUsable workbook images, crops, and annotations will be saved "
+                    "under the results folder in extracted_images."
+                )
+            else:
+                self.log_message(
+                    "\nCropped images will be saved beside each source as *_cropped.*"
+                )
+                self.log_message(
+                    "Annotated images with per-spot areas will be saved as *_annotated.*"
+                )
+            self.log_message("")
 
             # Run the analysis
             summary_df, fig = process_granule_loss(

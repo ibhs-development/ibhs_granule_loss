@@ -13,3 +13,4 @@ scikit-image
 opencv-python-headless
 matplotlib
 Pillow
+openpyxl
