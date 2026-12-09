@@ -32,6 +32,22 @@ DEFORMATION_SCALE_MODES = (
     DEFORMATION_SCALE_SQUARE,
     DEFORMATION_SCALE_XY,
 )
+DEFORMATION_SUMMARY_COLUMNS = (
+    "excel_row",
+    "measurement_data_name",
+    "status",
+    "dent_count",
+    "total_volume_mm3",
+    "total_area_mm2",
+    "minimum_depth_mm",
+    "mean_dent_depth_mm",
+    "mm_per_pixel_x",
+    "mm_per_pixel_y",
+    "scale_source",
+    "legend_source",
+    "volume_is_lower_bound",
+    "notes",
+)
 
 # Read defaults from deformation_analyzer's own parser so its CLI and GUI stay
 # aligned if a default is adjusted later.
@@ -685,27 +701,13 @@ class GranuleLossApp:
 
         deformation_summary.columnconfigure(0, weight=1)
         deformation_summary.rowconfigure(0, weight=1)
-        deformation_columns = (
-            "measurement_data_name",
-            "dent_count",
-            "total_volume_mm3",
-            "total_area_mm2",
-            "minimum_depth_mm",
-            "mean_dent_depth_mm",
-            "mm_per_pixel_x",
-            "mm_per_pixel_y",
-            "scale_source",
-            "legend_source",
-            "volume_is_lower_bound",
-            "notes",
-        )
         self.deformation_summary_tree = ttk.Treeview(
             deformation_summary,
-            columns=deformation_columns,
+            columns=DEFORMATION_SUMMARY_COLUMNS,
             show="headings",
             height=5,
         )
-        for column in deformation_columns:
+        for column in DEFORMATION_SUMMARY_COLUMNS:
             self.deformation_summary_tree.heading(column, text=column)
             if column == "measurement_data_name":
                 width = 150
@@ -945,18 +947,31 @@ class GranuleLossApp:
             with csv_path.open(newline="", encoding="utf-8") as source:
                 rows = list(csv.DictReader(source))
             self.deformation_events.put(("summary", rows))
+            analyzed_count = sum(row.get("status") == "analyzed" for row in rows)
+            skipped_count = sum(row.get("status") == "skipped" for row in rows)
 
             self.deformation_log_message("\n" + "=" * 70)
-            self.deformation_log_message("Analysis completed successfully.")
+            self.deformation_log_message(
+                f"Analysis completed. Analyzed {analyzed_count} row(s); "
+                f"skipped {skipped_count} row(s)."
+            )
             self.deformation_log_message(f"Summary CSV: {csv_path}")
             self.deformation_log_message("=" * 70)
+            completion_message = (
+                f"Analyzed {analyzed_count} row(s).\n"
+                f"Skipped {skipped_count} row(s).\n\n"
+            )
+            if skipped_count:
+                completion_message += "Skipped-row details are available in Summary and Logs.\n\n"
+            completion_message += (
+                f"Results saved to:\n{args.output_dir}\n\n"
+                f"Summary CSV:\n{csv_path.name}"
+            )
             self.deformation_events.put(
                 (
                     "info",
                     "Deformation Analysis Complete",
-                    f"Analyzed {len(rows)} workbook row(s).\n\n"
-                    f"Results saved to:\n{args.output_dir}\n\n"
-                    f"Summary CSV:\n{csv_path.name}",
+                    completion_message,
                 )
             )
         except Exception as exc:

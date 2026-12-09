@@ -143,6 +143,38 @@ class LegendCalibration:
     source: str
 
 
+DEFORMATION_RESULT_FIELDS = (
+    "workbook",
+    "sheet",
+    "excel_row",
+    "measurement_data_name",
+    "status",
+    "dent_count",
+    "dent_volumes_mm3",
+    "dent_areas_mm2",
+    "total_volume_mm3",
+    "total_area_mm2",
+    "minimum_depth_mm",
+    "mean_dent_depth_mm",
+    "mm_per_pixel_x",
+    "mm_per_pixel_y",
+    "scale_source",
+    "legend_source",
+    "depth_min_mm",
+    "depth_max_mm",
+    "dent_depth_threshold_mm",
+    "baseline_depth_mm",
+    "minimum_region_area_mm2",
+    "valid_color_fraction",
+    "minimum_legend_color_fraction",
+    "legend_is_clipped",
+    "volume_is_lower_bound",
+    "original_image",
+    "annotated_image",
+    "notes",
+)
+
+
 def normalize_header(value: object) -> str:
     return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
 
@@ -1035,8 +1067,8 @@ def run(args: argparse.Namespace) -> Path:
     assert fallback_scale is not None
 
     row_legends: dict[int, LegendCalibration] = {}
+    legend_errors: dict[int, str] = {}
     if legend_column is not None:
-        legend_errors: dict[int, str] = {}
         for row in usable_rows:
             legend_item = images.get((row, legend_column))
             if legend_item is None:
@@ -1055,11 +1087,6 @@ def run(args: argparse.Namespace) -> Path:
                 )
             except (RuntimeError, ValueError) as exc:
                 legend_errors[row] = str(exc)
-        if legend_errors:
-            details = "; ".join(
-                f"row {row}: {error}" for row, error in legend_errors.items()
-            )
-            raise ValueError(f"Row-specific legend calibration failed. {details}")
     else:
         if explicit_depth_range is None:
             raise ValueError(
@@ -1083,11 +1110,30 @@ def run(args: argparse.Namespace) -> Path:
     for row in usable_rows:
         color_item = images[(row, image_column)]
         color = color_item.open()
+        measurement_value = worksheet.cell(row, name_column).value
+        measurement_name = str(measurement_value or f"row_{row}")
+        legend = row_legends.get(row)
+        if legend is None:
+            reason = legend_errors.get(row, "Legend calibration is unavailable.")
+            note = f"Legend calibration failed: {reason}"
+            skipped_record = dict.fromkeys(DEFORMATION_RESULT_FIELDS, "")
+            skipped_record.update(
+                {
+                    "workbook": args.input_xlsx.name,
+                    "sheet": worksheet.title,
+                    "excel_row": row,
+                    "measurement_data_name": measurement_name,
+                    "status": "skipped",
+                    "notes": note,
+                }
+            )
+            records.append(skipped_record)
+            print(f"row {row:>3} {measurement_name:<24} skipped: {note}")
+            continue
         scale = row_scales.get(row, fallback_scale)
         scale_note = ""
         if row not in row_scales:
             scale_note = scale_errors.get(row, "Per-row scale unavailable.")
-        legend = row_legends[row]
         palette_rgb = legend.palette_rgb
         palette_depth_mm = legend.palette_depth_mm
         depth_min_mm = legend.depth_min_mm
@@ -1109,8 +1155,6 @@ def run(args: argparse.Namespace) -> Path:
             edge_margin_pixels=args.edge_margin_pixels,
             palette_depth_mm=palette_depth_mm,
         )
-        measurement_value = worksheet.cell(row, name_column).value
-        measurement_name = str(measurement_value or f"row_{row}")
         basename = f"{source_stem}__{safe_filename(measurement_name)}"
         original_suffix = "." + safe_filename(color_item.image_format.lower())
         if original_suffix not in {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff"}:
@@ -1218,14 +1262,16 @@ def run(args: argparse.Namespace) -> Path:
     csv_path = args.output_dir / f"{source_stem}__dent_volumes.csv"
     if records:
         with csv_path.open("w", newline="", encoding="utf-8") as output:
-            writer = csv.DictWriter(output, fieldnames=list(records[0]))
+            writer = csv.DictWriter(output, fieldnames=DEFORMATION_RESULT_FIELDS)
             writer.writeheader()
             writer.writerows(records)
     else:
         raise ValueError("All source images were black; no rows were analyzed.")
+    analyzed_count = sum(record["status"] == "analyzed" for record in records)
+    skipped_count = sum(record["status"] == "skipped" for record in records)
     print(
-        f"Wrote {len(records)} analyzed rows to {csv_path}; "
-        f"ignored {skipped_black} black rows."
+        f"Wrote {analyzed_count} analyzed rows and {skipped_count} skipped rows "
+        f"to {csv_path}; ignored {skipped_black} black rows."
     )
     return csv_path
 
